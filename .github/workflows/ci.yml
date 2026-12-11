@@ -48,8 +48,6 @@ jobs:
       - name: Run local integration test
         run: python tests/test_local.py
 
-  # The uses: ./ jobs pull the image pinned in action.yml; only this job runs
-  # this commit's Dockerfile and app/.
   docker-build:
     name: Docker Build
     runs-on: ubuntu-latest
@@ -76,7 +74,7 @@ jobs:
             -e INPUT_OUTPUT_FORMAT=json \
             commit-info-extractor:ci
           grep -x 'key_variable=ENVIRONMENT' "$RUNNER_TEMP/files/output"
-          grep '^match_count=' "$RUNNER_TEMP/files/output"
+          grep -E '^match_count=[0-9]+$' "$RUNNER_TEMP/files/output"
 
       - name: Reject a blocked extract_command
         run: |
@@ -96,18 +94,32 @@ jobs:
         with:
           fetch-depth: 10
 
+      - name: Stage the action from this commit
+        # ./ runs the image pinned in action.yml, not this commit's code.
+        run: |
+          set -euo pipefail
+          mkdir .action
+          git archive HEAD | tar -x -C .action
+          sed -i -E "s|^(\s*image:\s*)docker://.*|\1'Dockerfile'|" .action/action.yml
+          grep -qE "^\s*image: 'Dockerfile'$" .action/action.yml
+          echo '/.action/' >> .git/info/exclude
+
       - name: Test default extraction
         id: extract-default
-        uses: ./
+        uses: ./.action
         with:
           commit_limit: '5'
 
       - name: Verify output
+        env:
+          KEY: ${{ steps.extract-default.outputs.key_variable }}
+          VALUE: ${{ steps.extract-default.outputs.value_variable }}
         run: |
-          cat <<'EOF'
-          key_variable=${{ steps.extract-default.outputs.key_variable }}
-          value_variable=${{ steps.extract-default.outputs.value_variable }}
-          EOF
+          printf 'key_variable=%s\nvalue_variable=%s\n' "$KEY" "$VALUE"
+          if [ "$KEY" != "ENVIRONMENT" ] || [ -z "$VALUE" ]; then
+            echo "FAIL: expected key_variable=ENVIRONMENT and a non-empty value_variable"
+            exit 1
+          fi
           echo "PASS: basic extraction completed"
 
   test-pattern-extraction:
@@ -120,9 +132,19 @@ jobs:
         with:
           fetch-depth: 10
 
+      - name: Stage the action from this commit
+        # ./ runs the image pinned in action.yml, not this commit's code.
+        run: |
+          set -euo pipefail
+          mkdir .action
+          git archive HEAD | tar -x -C .action
+          sed -i -E "s|^(\s*image:\s*)docker://.*|\1'Dockerfile'|" .action/action.yml
+          grep -qE "^\s*image: 'Dockerfile'$" .action/action.yml
+          echo '/.action/' >> .git/info/exclude
+
       - name: Test with extract_pattern
         id: extract-pattern
-        uses: ./
+        uses: ./.action
         with:
           commit_limit: '5'
           extract_pattern: '(feat|fix|docs|chore):'
@@ -130,10 +152,15 @@ jobs:
           debug: 'true'
 
       - name: Verify pattern output
+        env:
+          MATCH_COUNT: ${{ steps.extract-pattern.outputs.match_count }}
         run: |
-          cat <<'EOF'
-          match_count=${{ steps.extract-pattern.outputs.match_count }}
-          EOF
+          echo "match_count=$MATCH_COUNT"
+          # The last 5 commits may hold no match, so 0 is valid; empty is not.
+          if ! [[ "$MATCH_COUNT" =~ ^[0-9]+$ ]]; then
+            echo "FAIL: match_count is not a number"
+            exit 1
+          fi
           echo "PASS: pattern extraction completed"
 
   test-options:
@@ -168,9 +195,19 @@ jobs:
         with:
           fetch-depth: 10
 
+      - name: Stage the action from this commit
+        # ./ runs the image pinned in action.yml, not this commit's code.
+        run: |
+          set -euo pipefail
+          mkdir .action
+          git archive HEAD | tar -x -C .action
+          sed -i -E "s|^(\s*image:\s*)docker://.*|\1'Dockerfile'|" .action/action.yml
+          grep -qE "^\s*image: 'Dockerfile'$" .action/action.yml
+          echo '/.action/' >> .git/info/exclude
+
       - name: Test ${{ matrix.name }}
         id: extract
-        uses: ./
+        uses: ./.action
         with:
           commit_limit: ${{ matrix.commit_limit }}
           pretty: ${{ matrix.pretty }}
@@ -178,9 +215,14 @@ jobs:
           key_variable: ${{ matrix.key_variable || 'ENVIRONMENT' }}
 
       - name: Verify output
+        env:
+          KEY: ${{ steps.extract.outputs.key_variable }}
+          VALUE: ${{ steps.extract.outputs.value_variable }}
+          EXPECTED_KEY: ${{ matrix.key_variable || 'ENVIRONMENT' }}
         run: |
-          cat <<'EOF'
-          key=${{ steps.extract.outputs.key_variable }}
-          value=${{ steps.extract.outputs.value_variable }}
-          EOF
+          printf 'key=%s\nvalue=%s\n' "$KEY" "$VALUE"
+          if [ "$KEY" != "$EXPECTED_KEY" ] || [ -z "$VALUE" ]; then
+            echo "FAIL: expected key=$EXPECTED_KEY and a non-empty value"
+            exit 1
+          fi
           echo "PASS: ${{ matrix.name }} completed"
